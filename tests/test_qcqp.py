@@ -1530,3 +1530,142 @@ def test_gen_ineq_keeps_positional_order():
     )
     for qcqp in (dense, sparse):
         assert qcqp.verbose == 0 and not np.any(qcqp.gen_ineq)
+
+
+# --- gradient and constraint operators with many general constraints -----------
+
+
+def _dense_qcqp_for_gradient(n_gen, n=10, k=3, seed=6):
+    """Dense counterpart of _sparse_qcqp_for_assembly, with general constraints."""
+    rng = np.random.default_rng(seed)
+
+    def rc(shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+    Projlist = [sp.diags_array(rc(n), format="csc") for _ in range(k)]
+    return DenseSharedProjQCQP(
+        np.eye(n) * 3.0,
+        rc(n),
+        0.0,
+        rc((n, n)),
+        rc(n),
+        Projlist,
+        A2=rc((n, n)),
+        B_j=[rc((n, n)) for _ in range(n_gen)] or None,
+        s_2j=[rc(n) for _ in range(n_gen)] or None,
+        c_2j=rng.standard_normal(n_gen) if n_gen else None,
+    )
+
+
+def _reference_gradients(qcqp, lags, penalty_vectors):
+    """Dual and penalty gradients written out one constraint at a time, from the
+    problem data rather than from precomputed_As and Fs."""
+    x = qcqp._get_xstar(lags)[0]
+    A = qcqp._get_total_A(lags)
+    A = A.toarray() if sp.issparse(A) else np.asarray(A)
+    ps = [la.solve(A, v) for v in penalty_vectors]
+    A1, A2, s1 = qcqp.A1, qcqp.A2, qcqp.s1
+
+    def quad_proj(P, y):  # Re(y^† A1 P A2 y)
+        return np.real(np.vdot(y, A1 @ (P @ (A2 @ y))))
+
+    def quad_gen(B, y):  # Re(y^† A2^† B A2 y)
+        return np.real(np.vdot(A2 @ y, B @ (A2 @ y)))
+
+    grad, grad_pen = [], []
+    for k in range(qcqp.n_proj_constr):
+        P = qcqp.Proj[k]
+        grad.append(-quad_proj(P, x) + 2 * np.real(np.vdot(A2 @ x, P.conj().T @ s1)))
+        grad_pen.append(-sum(quad_proj(P, p) for p in ps))
+    for B, s2, c2 in zip(qcqp.B_j, qcqp.s_2j, qcqp.c_2j):
+        grad.append(-quad_gen(B, x) + 2 * np.real(np.vdot(A2 @ x, s2)) + c2)
+        grad_pen.append(-sum(quad_gen(B, p) for p in ps))
+    return np.array(grad), np.array(grad_pen)
+
+
+@pytest.mark.parametrize("formulation", ["sparse_diag", "sparse_general", "dense"])
+@pytest.mark.parametrize("n_gen", [0, 3])
+@pytest.mark.parametrize("n_penalty", [0, 2])
+def test_grad_only_dual_gradient_matches_per_constraint_formula(
+    formulation, n_gen, n_penalty
+):
+    """The get_grad-only branch (used by BFGS and the gradient steps of Newton) gives
+    the dual and penalty gradients of the definition, for projector and general
+    constraints, and the same gradient as the get_hess branch."""
+    if formulation == "dense":
+        qcqp = _dense_qcqp_for_gradient(n_gen)
+    else:
+        qcqp = _sparse_qcqp_for_assembly(formulation == "sparse_diag", n_gen)
+    rng = np.random.default_rng(4)
+    n = qcqp.A0.shape[0]
+    lags = 1e-3 * rng.standard_normal(qcqp.get_number_constraints())
+    assert qcqp.is_dual_feasible(lags)
+    pvs = [1e-2 * (rng.standard_normal(n) + 1j * rng.standard_normal(n))
+           for _ in range(n_penalty)]
+
+    _, grad, _, aux = qcqp.get_dual(lags, get_grad=True, penalty_vectors=pvs or None)
+    want_grad, want_pen = _reference_gradients(qcqp, lags, pvs)
+    scale = np.max(np.abs(want_grad))
+    assert np.allclose(aux.dualgrad_real, want_grad, rtol=1e-10, atol=1e-12 * scale)
+    if n_penalty:
+        assert np.allclose(aux.grad_penalty, want_pen, rtol=1e-10, atol=1e-12 * scale)
+        assert np.allclose(grad, want_grad + want_pen, rtol=1e-10, atol=1e-12 * scale)
+
+    _, grad_h, _, aux_h = qcqp.get_dual(
+        lags, get_grad=True, get_hess=True, penalty_vectors=pvs or None
+    )
+    assert np.allclose(grad_h, grad, rtol=1e-10, atol=1e-12 * scale)
+
+
+def test_stacked_constraint_operators_follow_constraint_edits(sparse_qcqp_data):
+    """_allA_at_v (one product with the stacked A_k) matches applying each A_k, and the
+    stack is rebuilt after every edit to the constraint set."""
+    qcqp = sparse_qcqp_data["qcqp"]
+    qcqp.current_lags = qcqp.find_feasible_lags()
+    rng = np.random.default_rng(1)
+
+    def check():
+        v = rng.standard_normal(qcqp.A0.shape[0]) + 1j * rng.standard_normal(
+            qcqp.A0.shape[0]
+        )
+        want = np.column_stack([Ak @ v for Ak in qcqp.precomputed_As])
+        got = qcqp._allA_at_v(v)
+        assert got.shape == want.shape
+        assert np.allclose(got, want, rtol=1e-12, atol=1e-12 * np.abs(want).max())
+
+    check()
+    assert qcqp._stacked_As() is not None
+    edits = [
+        lambda: qcqp.add_constraints(
+            [rng.standard_normal(qcqp.Proj.Pstruct.size) + 0j]
+        ),
+        lambda: qcqp.merge_lead_constraints(merged_num=2),
+        lambda: qcqp.refine_projectors(),
+    ]
+    for edit in edits:
+        edit()
+        check()
+
+
+def test_assembly_map_is_sparse_with_many_general_constraints():
+    """With many general constraints touching few entries each, the assembly map stays
+    small (it used to be a dense nnz x n_constr block) and still matches the sum."""
+    n, n_gen = 12, 60
+    rng = np.random.default_rng(9)
+    base = _sparse_qcqp_for_assembly(True, 0, n=n)
+    B_j, s_2j = [], []
+    for j in range(n_gen):
+        i = j % n
+        B_j.append(sp.csc_array(([1.0 + 0j], ([i], [(i + 1) % n])), shape=(n, n)))
+        s_2j.append(np.zeros(n, dtype=complex))
+    qcqp = SparseSharedProjQCQP(
+        base.A0, base.s0, 0.0, base.A1, sp.csc_array(sp.eye_array(n, dtype=complex)),
+        base.s1, [base.Proj[i] for i in range(base.n_proj_constr)],
+        sp.csc_array(base.Proj.Pstruct, dtype=complex),
+        B_j=B_j, s_2j=s_2j, c_2j=np.zeros(n_gen),
+    )
+    lags = 1e-3 * rng.standard_normal(qcqp.get_number_constraints())
+    _assert_total_A_matches_elementwise(qcqp, lags)
+    D = qcqp._assembly_map[4]
+    assert sp.issparse(D) and D.shape[1] == qcqp.get_number_constraints()
+    assert D.nnz <= sum(sp.csc_array(Ak).nnz for Ak in qcqp.precomputed_As)

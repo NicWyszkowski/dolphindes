@@ -160,6 +160,55 @@ class TestPhotonicsAdjoint:
             f"finite difference test. FD: {fd_grad}, Adjoint: {adj_grad}"
         )
 
+    def test_green_objective_matches_sparse(self, setup_params):
+        """structure_objective_green (design-region Green's function) gives the same
+        objective and gradient as structure_objective_sparse (full-grid solves), with
+        a non-vacuum background and an objective with a quadratic term."""
+        p = setup_params
+        problem = Photonics_TM_FDFD(
+            omega=p["omega"],
+            geometry=p["geometry"],
+            chi=p["chi"],
+            chi_background=p["chi_background"],
+            des_mask=p["des_mask"],
+            ji=p["ji"],
+            sparseQCQP=True,
+        )
+        problem.get_ei(p["ji"], update=True)
+        problem.set_objective(A0=p["A0"], s0=p["s0"], c0=p["c0"], denseToSparse=True)
+
+        ndof = int(np.sum(p["des_mask"]))
+        rng = np.random.default_rng(0)
+        for dof in (rng.random(ndof), (rng.random(ndof) > 0.6).astype(float)):
+            grad_sparse, grad_green = np.zeros(ndof), np.zeros(ndof)
+            obj_sparse = problem.structure_objective_sparse(dof, grad_sparse)
+            obj_green = problem.structure_objective_green(dof, grad_green)
+            assert np.isclose(obj_green, obj_sparse, rtol=1e-10)
+            scale = np.abs(grad_sparse).max()
+            assert np.allclose(grad_green, grad_sparse, rtol=1e-8, atol=1e-10 * scale)
+            assert obj_green == problem.structure_objective_green(dof, [])
+
+        # G is cached, and rebuilt when the operators are set up again
+        G = problem._get_design_green()
+        assert problem._get_design_green() is G
+        problem.setup_EM_operators()
+        assert problem._get_design_green() is not G
+
+    def test_green_objective_needs_sparse_convention(self, setup_params):
+        """In the dense convention A0 and s0 act on sqrt(W) p, not on es."""
+        p = setup_params
+        problem = Photonics_TM_FDFD(
+            omega=p["omega"],
+            geometry=p["geometry"],
+            chi=p["chi"],
+            chi_background=p["chi_background"],
+            des_mask=p["des_mask"],
+            ji=p["ji"],
+            sparseQCQP=False,
+        )
+        with pytest.raises(ValueError, match="sparseQCQP=True"):
+            problem.structure_objective_green(np.zeros(int(p["des_mask"].sum())), [])
+
     def test_sparse_dense_objective_consistency(self, setup_params):
         """Check that sparse and dense objectives give the same value for the same dof."""
         p = setup_params

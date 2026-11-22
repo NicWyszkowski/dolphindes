@@ -5,6 +5,26 @@ while we're pre-1.0, the public API may still change between minor releases.
 
 ## Unreleased
 
+- **Faster dual solves with many general constraints:** the gradient-only branch of
+  `get_dual` (and its penalty gradient) now evaluates every constraint from the
+  precomputed `A_k` and `Fs`, as the Hessian branch already did, instead of forming
+  `A2^† B_j A2 x` one general constraint at a time; and `_allA_at_v` applies all
+  `A_k` as one product with their vertical stack (cached, dropped with the other
+  caches whenever the constraint set changes). Same gradient to roundoff. On an LDOS
+  bound with a pixel-wise mass constraint (3N + 3 multipliers), dual solves are
+  2.4–3x faster at N = 144 and 400.
+- **Sparse assembly map:** `_build_assembly_map` stores its `(nnz, n_constr)` block
+  as a sparse matrix. With hundreds of general constraints that each touch a few
+  entries, the dense block outgrew the 512 MB cap (682 MB at N = 400, 1203
+  constraints), so A(lags) fell back to summing every A_k (74 ms per assembly); the
+  sparse block holds 70k entries and assembles in 0.1 ms.
+- **New `Photonics_TM_FDFD.structure_objective_green`:** the same objective and
+  adjoint gradient as `structure_objective_sparse` (sparse QCQP convention), computed
+  with the dense design-region Green's function `Ginv^-1` instead of two full-grid
+  solves. About 100x faster per evaluation at 400 design pixels and about 9x at 1600;
+  the cost grows as the cube of the design-region size, so the full-grid method
+  remains the choice for large design regions.
+
 - **Tighter GCD bounds:** the smallest-eigenvector constraint GCD generates each
   iteration is now normalized as a whole rather than entry-by-entry. Dividing each
   entry by its own modulus flattened every magnitude to 1, keeping only the phase and

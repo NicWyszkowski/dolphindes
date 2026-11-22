@@ -241,10 +241,15 @@ class _SharedProjQCQP(ABC):
         # None means sum the A_k elementwise, _built distinguishes that from not
         # having built it yet
         self._assembly_map: Optional[
-            Tuple[Any, Any, Tuple[int, int], ComplexArray, ComplexArray]
+            Tuple[Any, Any, Tuple[int, int], ComplexArray, sp.csr_array]
         ] = None
         self._assembly_map_built = False
         self._assembly_map_max_bytes = 512 * 1024**2
+
+        # All A_k stacked vertically into one sparse matrix, built lazily by
+        # _stacked_As, so _allA_at_v is one product instead of a loop over the
+        # constraints. None means not built (or not applicable: dense A_k).
+        self._stacked_As_cache: Optional[sp.csr_array] = None
 
         if self.use_precomp:
             self.compute_precomputed_values()
@@ -360,22 +365,29 @@ class _SharedProjQCQP(ABC):
                 lags[i] * self.precomputed_As[i] for i in range(len(lags))
             )
         indptr, indices, shape, a0, D = self._assembly_map
-        data = a0 + D[:, : len(lags)] @ lags
+        if D.shape[1] != len(lags):
+            D = D[:, : len(lags)]
+        data = a0 + D @ lags
         return sp.csc_array((data, indices, indptr), shape=shape)
 
     def _build_assembly_map(
         self,
-    ) -> Optional[Tuple[Any, Any, Tuple[int, int], ComplexArray, ComplexArray]]:
+    ) -> Optional[Tuple[Any, Any, Tuple[int, int], ComplexArray, sp.csr_array]]:
         """Return a fixed-pattern representation of A(lags), or None if unavailable.
 
         Every A_k is supported inside one lags-independent pattern so A(lags) needs no
         index merging at all. Holding each A_k's entries in their slots in that pattern
-        as the columns of a dense ``(nnz, n_constr)`` block D,
+        as the columns of a ``(nnz, n_constr)`` block D,
 
             A(lags).data = a0 + D @ lags
 
-        which is one operation over contiguous memory in place of ``n_constr`` sparse
+        which is one sparse matrix-vector product in place of ``n_constr`` sparse
         additions that each merge two index structures and allocate.
+
+        D is stored sparse: each A_k usually touches a small part of the shared
+        pattern (a general constraint on a few variables touches a handful of its
+        entries), so a dense D is mostly zeros and grows as nnz * n_constr. With a
+        few hundred pixel-wise constraints a dense D ran to hundreds of MB.
 
         Returns None (leaving the elementwise sum in use) when the formulation is
         dense, where the A_k are full n^2 matrices with no pattern to share, or when
@@ -412,14 +424,18 @@ class _SharedProjQCQP(ABC):
         union.sort_indices()
 
         nnz = union.nnz
-        if nnz * len(mats[1:]) * dtype.itemsize > self._assembly_map_max_bytes:
+        n_constr = len(mats) - 1
+        # sparse D: one value and one index per stored entry, plus row pointers
+        D_nnz = sum(m.nnz for m in mats[1:])
+        D_bytes = D_nnz * (dtype.itemsize + 8) + (nnz + 1) * 8
+        if D_bytes > self._assembly_map_max_bytes:
             return None
 
         slot_carrier = union.copy()
         slot_carrier.data = np.arange(1, nnz + 1, dtype=float)
 
         a0 = np.zeros(nnz, dtype=dtype)
-        D = np.zeros((nnz, len(self.precomputed_As)), dtype=dtype)
+        rows, cols, vals = [], [], []
         for j, m in enumerate(mats):
             slots = sp.csc_array(slot_carrier.multiply(pattern(m)))
             slots.sort_indices()
@@ -427,7 +443,17 @@ class _SharedProjQCQP(ABC):
             if j == 0:
                 a0[pos] = m.data
             else:
-                D[pos, j - 1] = m.data
+                rows.append(pos)
+                cols.append(np.full(pos.size, j - 1, dtype=np.int64))
+                vals.append(m.data)
+        D = sp.csr_array(
+            (
+                np.concatenate(vals).astype(dtype, copy=False),
+                (np.concatenate(rows), np.concatenate(cols)),
+            ),
+            shape=(nnz, n_constr),
+            dtype=dtype,
+        )
 
         return union.indptr, union.indices, union.shape, a0, D
 
@@ -494,6 +520,8 @@ class _SharedProjQCQP(ABC):
         self._factor_cache.clear()
         self._assembly_map = None
         self._assembly_map_built = False
+        # the stacked A_k are a copy of precomputed_As too
+        self._stacked_As_cache = None
 
     def _store_factor(self, key: bytes, A: Any, factor: Any) -> None:
         """Record (A, factor) for ``key`` and mark it the active factorization.
@@ -737,15 +765,41 @@ class _SharedProjQCQP(ABC):
         -------
         ComplexArray
             Block of shape (len(v), n_proj_constr + n_gen_constr).
+
+        Notes
+        -----
+        When every A_k is sparse this is one product with the stacked A_k
+        (:meth:`_stacked_As`): a loop over the constraints costs a Python-level
+        sparse product per constraint, which dominates once there are hundreds of
+        (general) constraints.
         """
         # Sized from the loop's own source: precomputed_As always has one entry per
         # constraint, but sizing from get_number_constraints() instead would leave
         # trailing columns uninitialized in the case
         # of a subclass that over-rides that.
-        out = np.empty((len(v), len(self.precomputed_As)), dtype=complex)
-        for k, Ak in enumerate(self.precomputed_As):
-            out[:, k] = Ak @ v
+        k, n = len(self.precomputed_As), len(v)
+        stacked = self._stacked_As()
+        if stacked is not None:
+            # row block k of stacked @ v is A_k @ v
+            return np.ascontiguousarray((stacked @ v).reshape(k, n).T, dtype=complex)
+        out = np.empty((n, k), dtype=complex)
+        for j, Ak in enumerate(self.precomputed_As):
+            out[:, j] = Ak @ v
         return out
+
+    def _stacked_As(self) -> Optional[sp.csr_array]:
+        """Return all A_k stacked vertically as one sparse matrix, or None.
+
+        Built on first use and dropped by ``_invalidate_factor_cache`` whenever the
+        constraint set changes. None when there are no constraints or any A_k is
+        dense (the dense formulation), where stacking would only copy the A_k.
+        """
+        if getattr(self, "_stacked_As_cache", None) is None:
+            As = self.precomputed_As
+            if not As or not all(sp.issparse(Ak) for Ak in As):
+                return None
+            self._stacked_As_cache = sp.csr_array(sp.vstack(As, format="csr"))
+        return self._stacked_As_cache
 
     def get_dual(
         self,
@@ -809,47 +863,18 @@ class _SharedProjQCQP(ABC):
             hess = 2 * np.real(Ftot.conj().T @ self._Acho_solve(Ftot))
 
         elif get_grad:
-            # Generic projector gradient (works for diagonal and general P)
-            # Let y := A2 @ x*, u := A1^H @ x*
-            # For diagonal projectors only (legacy), we had:
-            #   term1_diag = -Re((x*^H A1) @ (Pdiags * y[:, None]))
-            #              = -Re(((x*^H A1) ⊙ y^T) @ Pdiags)
-            #              = -Re((x_conj_A1 * y) @ Pdiags)
-            #   term2_diag =  2 Re(y^H @ (Pdiags^* ⊙ s1))
-            #              =  2 Re((y^* ⊙ s1)^T @ Pdiags^*)
-            # New unified expressions using Projectors:
-            #   Py       = [P_1 y, ..., P_k y]            (n x k)
-            #   Ps1_dag  = [P_1^† s1, ..., P_k^† s1]      (n x k)
-            #   term1    = -Re(u^H Py)                    (k,)
-            #   term2    =  2 Re(y^H Ps1_dag)             (k,)
-            # For diagonal P, Py == Pdiags ⊙ y and Ps1_dag == Pdiags^* ⊙ s1, so the
-            # new expressions reduce exactly to the legacy vectorized formulas above.
-            A2_xstar = self.A2 @ xstar  # (n,)  aka y
-            u = self.A1.conj().T @ xstar  # (n,)  aka A1^H x*
-            Py = self.Proj.allP_at_v(A2_xstar)  # (n, k)  columns: P_j y
-
-            term1_proj = -np.real(u.conj() @ Py)  # (k,) float64
-            term2_proj = 2.0 * np.real(
-                xstar.conj() @ self.Fs[:, : self.n_proj_constr]
-            )  # (k,) float64
-            proj_grad = term1_proj + term2_proj  # (k,) float64
-
-            if self.n_gen_constr > 0:
-                gen_constr_grad = np.zeros(self.n_gen_constr, dtype=float)
-                for i in range(self.n_gen_constr):
-                    gen_constr_grad[i] = np.real(
-                        -xstar.conj().T
-                        @ self.A2.conj().T
-                        @ self.B_j[i]
-                        @ self.A2
-                        @ xstar
-                        + 2 * xstar.conj().T @ self.A2.conj().T @ self.s_2j[i]
-                        + self.c_2j[i]
-                    )
-                grad_full = np.concatenate((proj_grad, gen_constr_grad))
-                grad = cast(FloatNDArray, grad_full)
-            else:
-                grad = cast(FloatNDArray, proj_grad)
+            # Same expression as the get_hess branch: constraint k contributes
+            #   d(dual)/d(lag_k) = Re(x*^† (2 F_k - A_k x*)) (+ c_k for general ones)
+            # with A_k = Sym(A1 P_k A2) or Sym(A2^† B_j A2) and F_k the columns of Fs,
+            # so x*^† A_k x* = Re(x*^† A1 P_k A2 x*) etc. Evaluating it from the
+            # precomputed A_k and Fs keeps the cost independent of how many general
+            # constraints there are; building A2^† B_j A2 x* one constraint at a time
+            # dominated the dual solve once there were hundreds of them.
+            grad = cast(
+                FloatNDArray,
+                np.real(xstar.conj() @ (2 * self.Fs - self._allA_at_v(xstar))),
+            )
+            grad[self.n_proj_constr :] += self.c_2j
 
         # Boundary penalty for the PSD boundary
         dualval_penalty = 0.0
@@ -882,33 +907,12 @@ class _SharedProjQCQP(ABC):
 
             elif get_grad:
                 grad = cast(FloatNDArray, grad)
-                P = self.n_proj_constr
-                G = self.n_gen_constr
-
-                proj_grad_penalty = np.zeros(P)
+                # dP/dl_k = sum_j -p_j^† A_k p_j with p_j = A^-1 v_j, as in the
+                # get_hess branch above.
+                grad_penalty = np.zeros(grad.shape[0])
                 for j in range(penalty_matrix.shape[1]):
                     pj = A_inv_penalty[:, j]
-                    yj = self.A2 @ pj
-                    uj = self.A1.conj().T @ pj
-                    Pyj = self.Proj.allP_at_v(yj)  # (n, k)
-                    proj_grad_penalty += -np.real(uj.conj() @ Pyj)  # (k,)
-
-                if G > 0:
-                    gen_constr_grad_penalty = np.zeros(G)
-                    for i in range(G):
-                        for j in range(penalty_matrix.shape[1]):
-                            gen_constr_grad_penalty[i] += np.real(
-                                -A_inv_penalty[:, j].conj().T
-                                @ self.A2.conj().T
-                                @ self.B_j[i]
-                                @ self.A2
-                                @ A_inv_penalty[:, j]
-                            )
-                    grad_penalty = np.zeros(P + G)
-                    grad_penalty[:P] = proj_grad_penalty
-                    grad_penalty[P:] = gen_constr_grad_penalty
-                else:
-                    grad_penalty = proj_grad_penalty
+                    grad_penalty -= np.real(pj.conj() @ self._allA_at_v(pj))
 
         dual_aux = DualAux(
             dualval_real=dualval,

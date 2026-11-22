@@ -14,6 +14,7 @@ import warnings
 from typing import Callable, Optional, Tuple, Union, cast
 
 import numpy as np
+import scipy.linalg as la
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from numpy.typing import NDArray
@@ -412,6 +413,99 @@ class Photonics_TM_FDFD(Photonics_FDFD):
             grad[:] = 2 * np.real(
                 (self.chi * v + self.omega**2 * self.chi * adj_v) * et
             )
+
+        return float(obj)
+
+    def _get_design_green(self) -> ComplexArray:
+        """Return the design-region Green's function G = Ginv^{-1} as a dense array.
+
+        In the sparse QCQP convention the scattered field in the design region is
+        es = G p, with G the background Green's function restricted to the design
+        region, and Ginv = G^{-1} is what ``setup_EM_operators`` builds. G is
+        computed once and cached against the Ginv it came from, so it is rebuilt if
+        the operators are set up again.
+        """
+        if self.Ginv is None:
+            self.setup_EM_operators()
+        assert self.Ginv is not None
+        cache = getattr(self, "_design_green_cache", None)
+        if cache is None or cache[0] is not self.Ginv:
+            G = la.inv(cast(sp.csc_array, self.Ginv).toarray())
+            self._design_green_cache = (self.Ginv, G)
+            return cast(ComplexArray, G)
+        return cast(ComplexArray, cache[1])
+
+    def structure_objective_green(
+        self, dof: NDArray[np.floating], grad: NDArray[np.floating]
+    ) -> float:
+        """
+        Structural objective and gradient through the design-region Green's function.
+
+        Returns the same objective and adjoint gradient as
+        :meth:`structure_objective_sparse` (same discretization, equal up to
+        roundoff), in the same NLOPT calling convention, but solves for the
+        scattered field inside the design region only: with p = chi dof (ei + es)
+        and es = G p,
+
+            (I - chi G diag(dof)) es = chi G (dof * ei),
+
+        a dense system the size of the design region, where
+        ``structure_objective_sparse`` solves Maxwell's equations on the whole grid
+        twice. This is much faster when the design region is small (a few hundred
+        to a few thousand pixels): at 400 pixels on a 100 x 104 grid an evaluation
+        takes a few milliseconds instead of several hundred. The cost grows as the
+        cube of the number of design pixels and G is held as a dense array, so for
+        large design regions ``structure_objective_sparse`` is the better choice.
+
+        Only for the sparse QCQP convention (``sparseQCQP=True``), where A0 and s0
+        act on the scattered field es.
+
+        Parameters
+        ----------
+        dof : ndarray of float
+            Pixel-wise structure degrees of freedom over the design region, as in
+            :meth:`structure_objective_sparse`.
+        grad : ndarray of float
+            Storage for the gradient with respect to dof; pass [] (or an empty
+            array) to compute the objective only.
+
+        Returns
+        -------
+        obj : float
+            The design objective for the structure specified by dof.
+        """
+        if isinstance(self.geometry, PolarFDFDGeometry):
+            raise NotImplementedError("Not implemented for Polar geometry yet.")
+        if not self.sparseQCQP:
+            raise ValueError(
+                "structure_objective_green needs sparseQCQP=True (A0 and s0 acting "
+                "on the scattered field); use structure_objective_dense otherwise."
+            )
+
+        assert self.des_mask is not None
+        assert self.A0 is not None
+        assert self.s0 is not None
+        assert self.ei is not None
+        assert self.chi is not None
+
+        G = self._get_design_green()
+        dof = np.asarray(dof, dtype=float)
+        ei_des = self.ei[self.des_mask]
+
+        # (I - chi G diag(dof)) es = chi G (dof * ei)
+        K = -self.chi * G * dof[None, :]
+        K[np.diag_indices_from(K)] += 1.0
+        lu = la.lu_factor(K, check_finite=False)
+        es = la.lu_solve(lu, self.chi * (G @ (dof * ei_des)), check_finite=False)
+
+        v = self.s0 - self.A0 @ es
+        obj = np.real(-np.vdot(es, self.A0 @ es) + 2 * np.vdot(self.s0, es) + self.c0)
+
+        if len(grad) > 0:
+            # d obj = 2 Re(v^† d es) with K d es = chi G diag(ei + es) d dof, so
+            # d obj / d dof = 2 Re(conj(G^† lam) chi (ei + es)) with K^† lam = v.
+            lam = la.lu_solve(lu, v, trans=2, check_finite=False)
+            grad[:] = 2 * np.real(np.conj(G.conj().T @ lam) * self.chi * (ei_des + es))
 
         return float(obj)
 
