@@ -24,6 +24,17 @@ while we're pre-1.0, the public API may still change between minor releases.
   solves. About 100x faster per evaluation at 400 design pixels and about 9x at 1600;
   the cost grows as the cube of the design-region size, so the full-grid method
   remains the choice for large design regions.
+- **Fixed:** `Projectors.get_Pdata_column_stack` returned too few entries for
+  non-diagonal projectors when a projector stores fewer entries than the shared
+  sparsity pattern (scipy drops the zero entries of a sum, which the old zero-template
+  addition relied on keeping), so GCD failed at its first orthonormalization. Entries
+  are now looked up in the pattern directly; missing ones are zero.
+- **More robust PSD penalty eigenvector:** `_get_PSD_penalty` caps ARPACK at 300
+  restarts and, if it does not converge, falls back to inverse iteration with the
+  factorization it already has. A cluster of nearly equal eigenvalues closest to 0
+  (e.g. one binary multiplier shared by every pixel of an aggregated mass-constrained
+  LDOS bound) made ARPACK fail after its default 10n restarts, which could take
+  minutes and stopped the dual solve.
 
 - **Tighter GCD bounds:** the smallest-eigenvector constraint GCD generates each
   iteration is now normalized as a whole rather than entry-by-entry. Dividing each

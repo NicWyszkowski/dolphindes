@@ -693,15 +693,51 @@ class _SharedProjQCQP(ABC):
             Corresponding eigenvalue (should be ≥ 0 at feasibility).
         """
         A, _factor = self._get_factorization(lags)
-        eigw, eigv = spla.eigsh(
-            A,
-            k=1,
-            sigma=0.0,
-            which="LM",
-            OPinv=self._shift_invert_OPinv(A),
-            return_eigenvectors=True,
-        )
+        try:
+            eigw, eigv = spla.eigsh(
+                A,
+                k=1,
+                sigma=0.0,
+                which="LM",
+                OPinv=self._shift_invert_OPinv(A),
+                return_eigenvectors=True,
+                # Each restart costs ~20 solves with the factor; a well separated
+                # eigenvalue converges in a few, and ARPACK's default (10 n restarts)
+                # can take minutes before it gives up on a cluster.
+                maxiter=300,
+            )
+        except spla.ArpackNoConvergence:
+            # A cluster of (nearly) equal eigenvalues closest to 0 can stall ARPACK,
+            # e.g. when many identical constraints share one multiplier. Any vector in
+            # that cluster serves as the penalty direction, so fall back to inverse
+            # iteration with the factorization of A computed above.
+            return self._inverse_iteration(A)
         return eigv[:, 0], eigw[0]
+
+    def _inverse_iteration(
+        self, A: sp.csc_array | ComplexArray, max_iter: int = 100, rtol: float = 1e-8
+    ) -> Tuple[ComplexArray, float]:
+        """Return (v, λ) for the eigenvalue of A closest to 0, by inverse iteration.
+
+        Uses the current factorization (``_Acho_solve``), so A must have just been
+        factorized. Converges to the eigenspace of the smallest eigenvalues at a rate
+        set by their ratio to the next ones; within a cluster of nearly equal
+        eigenvalues it returns some vector of the cluster, with its Rayleigh quotient.
+        """
+        rng = np.random.default_rng(0)
+        n = A.shape[0]
+        v = rng.standard_normal(n) + 1j * rng.standard_normal(n)
+        v /= np.linalg.norm(v)
+        lam = np.inf
+        for _ in range(max_iter):
+            w = self._Acho_solve(v)
+            v = w / np.linalg.norm(w)
+            lam_new = float(np.real(np.vdot(v, A @ v)))
+            converged = abs(lam_new - lam) <= rtol * abs(lam_new)
+            lam = lam_new
+            if converged:
+                break
+        return v, lam
 
     def _shift_invert_OPinv(
         self, A: sp.csc_array | ComplexArray

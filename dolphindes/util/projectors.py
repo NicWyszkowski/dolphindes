@@ -197,15 +197,22 @@ class Projectors:
         if self._is_diagonal:
             return self.Pdiags[self.Pstruct.indices, :]
 
-        P_stackV_fullsize_template = sp.vstack(
-            [self.Pstruct] * self._k, dtype=complex, format="csr"
-        )
-        P_stackV_fullsize_template.data[:] = 0.0
-        # template needed because individual P_j may be sparser than Pstruct
-        Pdata_stack = (P_stackV_fullsize_template + self.P_stackV).data
-        return cast(
-            ComplexArray, Pdata_stack.reshape((self.Pstruct.size, self._k), order="F")
-        )
+        # Individual P_j may store fewer entries than Pstruct (or explicit zeros), so
+        # look up where each stored entry sits in Pstruct's data order. (Adding a
+        # zero-valued Pstruct template does not work: scipy drops the entries of a
+        # sum that come out zero, which shortens the data of a sparser P_j.)
+        n_cols = self.Pstruct.shape[1]
+        struct = self.Pstruct
+        struct_rows = np.repeat(np.arange(struct.shape[0]), np.diff(struct.indptr))
+        struct_lin = struct_rows * n_cols + struct.indices  # in Pstruct data order
+        order = np.argsort(struct_lin, kind="stable")
+        P = self.P_stackV.tocoo()
+        block, row = np.divmod(P.row, self._n)
+        P_lin = row * n_cols + P.col
+        pos = order[np.searchsorted(struct_lin[order], P_lin)]
+        Pdata = np.zeros((self.Pstruct.size, self._k), dtype=complex)
+        np.add.at(Pdata, (pos, block), P.data)
+        return cast(ComplexArray, Pdata)
 
     def set_Pdata_column_stack(self, Pdata: SparseDense) -> None:
         """Set projectors from column-stacked sparse entries.

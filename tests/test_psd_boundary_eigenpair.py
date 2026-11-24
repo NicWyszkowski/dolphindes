@@ -146,3 +146,26 @@ def test_only_the_sparse_formulation_supplies_an_inverse_operator(qcqp):
         assert np.allclose(dense @ (operator @ b), b, atol=1e-8)
     else:
         assert operator is None
+
+
+def test_falls_back_to_inverse_iteration_when_arpack_stalls(qcqp, monkeypatch):
+    """If ARPACK does not converge, inverse iteration gives the same eigenpair.
+
+    ARPACK can stall on a cluster of nearly equal eigenvalues closest to zero (many
+    identical constraints sharing one multiplier). The fallback must still return
+    the smallest-magnitude eigenpair, here well separated, with a unit vector.
+    """
+    lags = np.zeros(qcqp.get_number_constraints())
+
+    def stalled(*args, **kwargs):
+        raise spla.ArpackNoConvergence("no convergence", np.array([]), np.zeros((0, 0)))
+
+    monkeypatch.setattr(spla, "eigsh", stalled)
+    v, lam = qcqp._get_PSD_penalty(lags)
+    A = _dense_A(qcqp, lags)
+    reference = la.eigvalsh(A)
+    closest = reference[np.argmin(np.abs(reference))]
+
+    assert np.isclose(lam, closest, rtol=1e-6)
+    assert np.isclose(np.linalg.norm(v), 1.0, rtol=1e-8)
+    assert np.linalg.norm(A @ v - lam * v) < 1e-5 * max(abs(lam), 1.0)
