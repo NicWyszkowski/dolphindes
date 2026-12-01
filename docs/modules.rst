@@ -8,4 +8,5 @@ API Reference
    maxwell
    photonics
    geometry
+   design
    util

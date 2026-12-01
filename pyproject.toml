@@ -101,10 +101,11 @@ exclude = ["build", "docs"]
 module = ["tests.*"]
 ignore_errors = true
 
-# The JAX bridge calls into JAX, which is only partially typed; relax untyped-call
-# and Any-return strictness there (our own signatures stay fully annotated).
+# The JAX bridge and design utilities call into JAX, which is only partially typed;
+# relax untyped-call and Any-return strictness there (our own signatures stay fully
+# annotated).
 [[tool.mypy.overrides]]
-module = ["dolphindes.maxwell.jax_fdfd"]
+module = ["dolphindes.maxwell.jax_fdfd", "dolphindes.design.*"]
 disallow_untyped_calls = false
 warn_return_any = false
 

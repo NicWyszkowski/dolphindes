@@ -26,4 +26,12 @@ util
 
 __version__ = "0.2.2"
 
-__all__ = ["photonics", "cvxopt", "geometry", "maxwell", "util", "__version__"]
+__all__ = [
+    "photonics",
+    "cvxopt",
+    "geometry",
+    "maxwell",
+    "design",
+    "util",
+    "__version__",
+]
