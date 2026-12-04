@@ -55,9 +55,15 @@ class Projectors:
 
         # Validate shapes and store metadata for fast slicing
         if not self.Plist:
-            # Allow empty projector list
+            # Allow empty projector list: empty stacks, so that projectors can be
+            # appended later (e.g. by gcd.add_constraints)
             self._k = 0
-            # Nothing else to build (no Pdiags/Pstack*)
+            if self._is_diagonal:
+                self.Pdiags = np.zeros((self._n, 0), dtype=complex)
+            else:
+                self.P_stackV = sp.csr_array((0, self._n), dtype=complex)
+                self.Pconj_stackH = sp.csc_array((self._n, 0), dtype=complex)
+            del self.Plist
             return
 
         n = self.Plist[0].shape[0]

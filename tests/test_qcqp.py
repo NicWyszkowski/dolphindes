@@ -852,6 +852,82 @@ def test_run_gcd_inner_solve_method(sparse_qcqp_data, monkeypatch, method, expec
     assert qcqp.current_dual is not None and np.isfinite(qcqp.current_dual)
 
 
+def _record_gcd_merges(qcqp, params, monkeypatch):
+    """Run GCD and return the number of projector constraints at every inner dual
+    solve, and for every merge the number of constraints and the dual value before
+    and after it."""
+    counts, merges = [], []
+    solve = type(qcqp).solve_current_dual_problem
+    merge = type(qcqp).merge_lead_constraints
+
+    def solve_spy(self, *args, **kwargs):
+        counts.append(self.n_proj_constr)
+        return solve(self, *args, **kwargs)
+
+    def merge_spy(self, *args, **kwargs):
+        before = self.n_proj_constr
+        dual_before = self.get_dual(self.current_lags)[0]
+        merge(self, *args, **kwargs)
+        dual_after = self.get_dual(self.current_lags)[0]
+        merges.append((before, self.n_proj_constr, dual_before, dual_after))
+
+    monkeypatch.setattr(type(qcqp), "solve_current_dual_problem", solve_spy)
+    monkeypatch.setattr(type(qcqp), "merge_lead_constraints", merge_spy)
+    qcqp.run_gcd(params)
+    return counts, merges
+
+
+@pytest.mark.parametrize("merge_all", [False, True])
+def test_run_gcd_merge_all(sparse_qcqp_data, monkeypatch, merge_all):
+    """By default a merge combines only as many of the oldest constraints as it
+    takes to get back to max_proj_cstrt_num. With merge_all it combines every
+    constraint from before the iteration into one and keeps the (at most two) just
+    added. Either way the merge leaves the dual value as it was."""
+    cap = 6
+    params = GCDHyperparameters(
+        max_gcd_iter_num=8,
+        max_proj_cstrt_num=cap,
+        gcd_iter_period=5,
+        gcd_tol=1e-3,
+        merge_all=merge_all,
+    )
+    qcqp = sparse_qcqp_data["qcqp"]
+    counts, merges = _record_gcd_merges(qcqp, params, monkeypatch)
+
+    assert len(merges) >= 2
+    for before, after, dual_before, dual_after in merges:
+        assert before > cap
+        assert after <= 3 if merge_all else after == cap
+        assert np.isclose(dual_before, dual_after, rtol=1e-6, atol=1e-7)
+    # every dual solve after the first merge has at most max_proj_cstrt_num constraints
+    first_merge = next(i for i, n in enumerate(counts) if n + 2 > cap)
+    assert max(counts[first_merge + 1 :]) <= cap
+    if merge_all:
+        # the constraints are built up again after each merge: 3, 5, 3, 5, ...
+        assert min(counts[first_merge + 1 :]) < cap
+    else:
+        assert set(counts[first_merge + 1 :]) == {cap}
+    assert qcqp.current_dual is not None and np.isfinite(qcqp.current_dual)
+
+
+def test_run_gcd_merge_all_keeps_small_cap(sparse_qcqp_data, monkeypatch):
+    """When max_proj_cstrt_num is too small to hold one merged constraint and the
+    two new ones, merge_all still leaves at most max_proj_cstrt_num constraints."""
+    cap = 2
+    params = GCDHyperparameters(
+        max_gcd_iter_num=4,
+        max_proj_cstrt_num=cap,
+        gcd_iter_period=5,
+        gcd_tol=1e-3,
+        merge_all=True,
+    )
+    qcqp = sparse_qcqp_data["qcqp"]
+    counts, merges = _record_gcd_merges(qcqp, params, monkeypatch)
+
+    assert merges and all(after == cap for _, after, _, _ in merges)
+    assert qcqp.n_proj_constr == cap
+
+
 @pytest.mark.parametrize("method", ["bfgs", "newton"])
 def test_solve_dual_reports_smallest_dual_without_penalties(
     sparse_qcqp_data, monkeypatch, method
@@ -1253,6 +1329,51 @@ def test_assembly_map_declined_for_dense(dense_qcqp_data):
     want = _elementwise_total_A(qcqp, lags)
     assert qcqp._assembly_map is None
     assert np.allclose(got, want, atol=1e-12)
+
+
+def _two_pattern_qcqp_parts(n=40, seed=11):
+    """Parts of a sparse QCQP with diagonal A1, A2 and two kinds of projector entries:
+    diagonal ones, whose constraint matrices Sym(A1 P A2) are diagonal, and
+    off-diagonal ones (j, j + n/2), whose constraint matrices couple distant
+    variables. The second kind has entries of A(lags) that the first kind lacks."""
+    rng = np.random.default_rng(seed)
+
+    def rc(shape):
+        return rng.standard_normal(shape) + 1j * rng.standard_normal(shape)
+
+    j = np.arange(n)
+    A0 = sp.csc_array(sp.eye_array(n, format="csc") * 3.0, dtype=complex)
+    A1, A2 = (sp.csc_array(sp.diags_array(rc(n))) for _ in range(2))
+    P_diag = sp.csc_array(sp.diags_array(rc(n)))
+    P_off = sp.csc_array((rc(n), (j, (j + n // 2) % n)), shape=(n, n))
+    Pstruct = sp.csc_array((P_diag != 0).maximum(P_off != 0))
+    return A0, rc(n), A1, A2, rc(n), [P_diag, P_off], Pstruct
+
+
+@pytest.mark.parametrize("n_start", [0, 1])
+def test_add_constraints_matches_construction(n_start):
+    """Constraints added with add_constraints give the same dual as constraints given
+    at construction: from an empty projector list (n_start=0), and when the added
+    constraint has entries of A(lags) that the starting one lacks (n_start=1), which
+    the symbolic Cholesky analysis done at construction has to cover."""
+    A0, s0, A1, A2, s1, Projlist, Pstruct = _two_pattern_qcqp_parts()
+    ref = SparseSharedProjQCQP(A0, s0, 0.0, A1, A2, s1, Projlist, Pstruct, verbose=0)
+    Pdata = ref.Proj.get_Pdata_column_stack()
+
+    qcqp = SparseSharedProjQCQP(
+        A0, s0, 0.0, A1, A2, s1, Projlist[:n_start], Pstruct, verbose=0
+    )
+    qcqp.add_constraints(
+        [Pdata[:, j].copy() for j in range(n_start, 2)], orthonormalize=False
+    )
+    assert qcqp.n_proj_constr == len(qcqp.Proj) == 2
+
+    lags = np.array([0.05, -0.03])
+    assert ref.is_dual_feasible(lags) and qcqp.is_dual_feasible(lags)
+    dual_ref, grad_ref = ref.get_dual(lags, get_grad=True)[:2]
+    dual, grad = qcqp.get_dual(lags, get_grad=True)[:2]
+    assert dual == pytest.approx(dual_ref, rel=1e-10)
+    assert np.allclose(grad, grad_ref, rtol=1e-8, atol=1e-12)
 
 
 def test_invalid_ortho_metric_raises():

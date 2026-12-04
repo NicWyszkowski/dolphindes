@@ -35,6 +35,21 @@ while we're pre-1.0, the public API may still change between minor releases.
   (e.g. one binary multiplier shared by every pixel of an aggregated mass-constrained
   LDOS bound) made ARPACK fail after its default 10n restarts, which could take
   minutes and stopped the dual solve.
+- **Fixed:** `SparseSharedProjQCQP` analyzed the sparsity pattern of A(lags) for
+  CHOLMOD from the constraints present at construction. A constraint added later
+  (`add_constraints`) with entries of A(lags) outside that pattern then gave wrong
+  dual values without any error (too low, so not valid bounds). The symbolic analysis
+  now covers every projector constraint `Pstruct` allows. Unchanged when the starting
+  constraints already fill `Pstruct`, as GCD's do.
+- **Fixed:** a QCQP created with an empty projector list could not have projector
+  constraints added (`Projectors.append` failed on the empty set), so all of them can
+  now be added with `add_constraints`.
+- **New:** `GCDHyperparameters(merge_all=True)` changes what GCD merges when an
+  iteration leaves more than `max_proj_cstrt_num` constraints: all the constraints
+  from before that iteration become one (keeping the dual value), instead of only
+  enough of the oldest to get back to `max_proj_cstrt_num`. The constraints the
+  iteration added are kept as they are. The dual solves that follow have fewer
+  multipliers, so they are cheaper but each can lower the bound less. Off by default.
 
 - **Tighter GCD bounds:** the smallest-eigenvector constraint GCD generates each
   iteration is now normalized as a whole rather than entry-by-entry. Dividing each

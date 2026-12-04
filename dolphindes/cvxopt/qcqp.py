@@ -20,6 +20,7 @@ import sksparse.cholmod
 from numpy.typing import ArrayLike
 
 from dolphindes.types import ComplexArray, FloatNDArray
+from dolphindes.util import Sym
 
 from ._base_qcqp import _SharedProjQCQP
 
@@ -174,7 +175,16 @@ class SparseSharedProjQCQP(_SharedProjQCQP):
         random_lags = np.random.rand(self.n_proj_constr + self.n_gen_constr)
         A = self._get_total_A(random_lags)
         assert sp.issparse(A)
-        A = sp.csc_array(A)
+        # Analyze the pattern of every projector constraint Pstruct allows, not only
+        # of the current ones: constraints added later (gcd.add_constraints) may
+        # have entries the current ones lack, and a numeric factorization of a
+        # matrix with entries outside the analyzed pattern is silently wrong.
+        # Random data, so that no entry of the pattern cancels (from a local
+        # generator, which leaves the global random stream as it was).
+        rng = np.random.default_rng(0)
+        P_all = self.Proj.Pstruct.astype(complex, copy=True)
+        P_all.data = rng.random(P_all.nnz) + 1j * rng.random(P_all.nnz)
+        A = sp.csc_array(A + Sym(self.A1 @ P_all @ self.A2))
 
         if self.verbose > 1:
             print(

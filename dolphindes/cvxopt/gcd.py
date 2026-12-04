@@ -379,6 +379,15 @@ class GCDHyperparameters:
         Period for checking GCD convergence.
     gcd_tol : float
         Relative tolerance for GCD convergence.
+    merge_all : bool
+        What to merge when an iteration leaves more than ``max_proj_cstrt_num``
+        constraints. If False (the default), the oldest constraints are merged into
+        one, just enough of them to bring the number back to ``max_proj_cstrt_num``.
+        If True, all the constraints from before that iteration are merged into
+        one, and GCD goes on with that constraint and the ones the iteration added
+        (their multipliers are still zero, so they are not merged). The dual solves
+        that follow have fewer multipliers and are cheaper, but each can lower the
+        bound less.
     """
 
     max_proj_cstrt_num: int = 10
@@ -389,6 +398,7 @@ class GCDHyperparameters:
     max_gcd_iter_num: int = 50
     gcd_iter_period: int = 5
     gcd_tol: float = 1e-2
+    merge_all: bool = False
 
     def __post_init__(self) -> None:
         """Validate that ortho_metric and method are among the supported values."""
@@ -587,6 +597,11 @@ def run_gcd(
     expensive. The goal of GCD is to approximate this tightest bound with greatly
     reduced computational cost.
 
+    With ``gcd_params.merge_all`` the constraints are combined differently: whenever
+    there are more than max_proj_cstrt_num, all the constraints from before that
+    iteration are merged into one, so the number of constraints drops to one plus
+    the ones just added and then grows again until the next merge.
+
     Parameters
     ----------
     QCQP : _SharedProjQCQP
@@ -606,6 +621,10 @@ def run_gcd(
         Period for checking convergence, by default 5.
     gcd_tol : float, optional
         Tolerance for convergence, by default 1e-2.
+    merge_all : bool, optional
+        Merge all the constraints from before the current iteration, rather than
+        only the oldest, when there are more than max_proj_cstrt_num. The default
+        is False.
 
     Notes
     -----
@@ -734,7 +753,13 @@ def run_gcd(
 
         ## merge old constraints if necessary
         if len(QCQP.Proj) > max_proj_cstrt_num:
-            QCQP.merge_lead_constraints(
-                merged_num=len(QCQP.Proj) - max_proj_cstrt_num + 1,
-                metric=ortho_metric,
-            )
+            # the fewest oldest constraints whose merge into one leaves
+            # max_proj_cstrt_num constraints
+            merged_num = len(QCQP.Proj) - max_proj_cstrt_num + 1
+            if gcd_params.merge_all:
+                # Every constraint from before this iteration. The ones just added
+                # are left out: their multipliers are still zero, so they would
+                # drop out of the merged constraint and be lost. (Never fewer than
+                # the default merges, so that at most max_proj_cstrt_num remain.)
+                merged_num = max(merged_num, len(QCQP.Proj) - len(new_Pdata_list))
+            QCQP.merge_lead_constraints(merged_num=merged_num, metric=ortho_metric)
